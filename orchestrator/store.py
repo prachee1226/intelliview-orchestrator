@@ -9,7 +9,6 @@ import uuid
 
 from models import RiskConfigCreate, RiskConfigUpdate, RiskConfigResponse, RiskWeights
 
-
 # Default fallback config — used when no job-specific config exists
 DEFAULT_WEIGHTS = RiskWeights()
 
@@ -26,21 +25,24 @@ def _to_response(record: dict) -> RiskConfigResponse:
 
 # ── CRUD ──────────────────────────────────────────────────────────────────────
 
+
 def create_config(data: RiskConfigCreate) -> RiskConfigResponse:
     # Prevent duplicate job positions
     for record in _store.values():
         if record["job_position"].lower() == data.job_position.lower():
-            raise ValueError(f"Config for '{data.job_position}' already exists. Use PUT to update.")
+            raise ValueError(
+                f"Config for '{data.job_position}' already exists. Use PUT to update."
+            )
 
     config_id = str(uuid.uuid4())
     now = _now()
     record = {
-        "id":           config_id,
+        "id": config_id,
         "job_position": data.job_position,
-        "weights":      data.weights,
-        "description":  data.description,
-        "created_at":   now,
-        "updated_at":   now,
+        "weights": data.weights,
+        "description": data.description,
+        "created_at": now,
+        "updated_at": now,
     }
     _store[config_id] = record
     return _to_response(record)
@@ -62,7 +64,9 @@ def list_configs() -> list[RiskConfigResponse]:
     return [_to_response(r) for r in _store.values()]
 
 
-def update_config(config_id: str, data: RiskConfigUpdate) -> Optional[RiskConfigResponse]:
+def update_config(
+    config_id: str, data: RiskConfigUpdate
+) -> Optional[RiskConfigResponse]:
     record = _store.get(config_id)
     if not record:
         return None

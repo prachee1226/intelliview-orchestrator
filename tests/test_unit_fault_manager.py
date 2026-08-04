@@ -71,8 +71,9 @@ def test_get_failure_log_decodes_json_entries():
     log = fm.get_failure_log(limit=10)
     assert all(entry["session_id"] == "s1" for entry in log)
     assert all(entry["failure_type"] == "task_exception" for entry in log)
-    assert log[0]["worker_id"] == "w1"  
-    
+    assert log[0]["worker_id"] == "w1"
+
+
 def test_handle_worker_failure_reassigns_tasks_and_logs():
     fm = _manager()
     with (
