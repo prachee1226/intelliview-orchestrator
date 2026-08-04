@@ -17,21 +17,27 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from database.db import Base
-from database.models import InterviewSession
+from database.models import Candidate, InterviewSession
 from orchestrator.session_manager import SessionManager
 from orchestrator.session_tracker import SessionTracker
 
 
 @pytest.fixture
-def db_session():
-    engine = create_engine("sqlite:///:memory:", future=True)
+def db_session(postgres_container):
+    engine = create_engine(
+        postgres_container.get_connection_url(),
+        future=True,
+    )
     Base.metadata.create_all(engine)
+
     TestingSessionLocal = sessionmaker(bind=engine)
     session = TestingSessionLocal()
+
     try:
         yield session
     finally:
         session.close()
+        Base.metadata.drop_all(engine)
         engine.dispose()
 
 
@@ -47,7 +53,11 @@ def _make_session(
         candidate_id=f"cand-{session_id}",
         status=status,
         risk_score=risk,
-        start_time=now - timedelta(minutes=started_minutes_ago) if started_minutes_ago else None,
+        start_time=(
+            now - timedelta(minutes=started_minutes_ago)
+            if started_minutes_ago
+            else None
+        ),
         end_time=now if status == "COMPLETED" else None,
         created_at=now,
         updated_at=now,
@@ -55,6 +65,16 @@ def _make_session(
 
 
 def test_session_tracker_active_sessions(db_session):
+    db_session.add_all(
+        [
+            Candidate(candidate_id="cand-s1", name="Test 1", email="test1@example.com"),
+            Candidate(candidate_id="cand-s2", name="Test 2", email="test2@example.com"),
+            Candidate(candidate_id="cand-s3", name="Test 3", email="test3@example.com"),
+            Candidate(candidate_id="cand-s4", name="Test 4", email="test4@example.com"),
+        ]
+    )
+    db_session.commit()
+
     db_session.add_all(
         [
             _make_session("s1", "QUEUED"),
@@ -77,6 +97,14 @@ def test_session_tracker_active_sessions(db_session):
 def test_session_tracker_high_risk(db_session):
     db_session.add_all(
         [
+            Candidate(candidate_id="cand-s1", name="Test 1", email="test1@example.com"),
+            Candidate(candidate_id="cand-s2", name="Test 2", email="test2@example.com"),
+            Candidate(candidate_id="cand-s3", name="Test 3", email="test3@example.com"),
+        ]
+    )
+    db_session.commit()
+    db_session.add_all(
+        [
             _make_session("s1", "COMPLETED", risk=0.9),
             _make_session("s2", "COMPLETED", risk=0.5),
             _make_session("s3", "COMPLETED", risk=0.1),
@@ -93,6 +121,15 @@ def test_session_tracker_high_risk(db_session):
 
 
 def test_session_tracker_statistics(db_session):
+    db_session.add_all(
+        [
+            Candidate(candidate_id="cand-s1", name="Test 1", email="test1@example.com"),
+            Candidate(candidate_id="cand-s2", name="Test 2", email="test2@example.com"),
+            Candidate(candidate_id="cand-s3", name="Test 3", email="test3@example.com"),
+            Candidate(candidate_id="cand-s4", name="Test 4", email="test4@example.com"),
+        ]
+    )
+    db_session.commit()
     db_session.add_all(
         [
             _make_session("s1", "COMPLETED", risk=0.1, started_minutes_ago=10),
@@ -112,7 +149,9 @@ def test_session_tracker_statistics(db_session):
     assert stats["completed_sessions"] == 2
     assert stats["failed_sessions"] == 1
     assert stats["risk_score_stats"]["high_risk_sessions"] == 1
-    assert stats["risk_score_stats"]["average_risk_score"] == pytest.approx(0.5, abs=1e-9)
+    assert stats["risk_score_stats"]["average_risk_score"] == pytest.approx(
+        0.5, abs=1e-9
+    )
 
 
 def test_session_manager_state_machine(db_session):
@@ -121,6 +160,14 @@ def test_session_manager_state_machine(db_session):
 
     smod.SessionLocal = lambda: db_session
 
+    db_session.add(
+        Candidate(
+            candidate_id="c1",
+            name="Test Candidate",
+            email="c1@example.com",
+        )
+    )
+    db_session.commit()
     db_session.add(
         InterviewSession(
             session_id="s1",
@@ -144,6 +191,15 @@ def test_session_manager_rejects_invalid_transition(db_session):
     import orchestrator.session_manager as smod
 
     smod.SessionLocal = lambda: db_session
+
+    db_session.add(
+        Candidate(
+            candidate_id="c2",
+            name="Test Candidate",
+            email="c2@example.com",
+        )
+    )
+    db_session.commit()
 
     db_session.add(
         InterviewSession(

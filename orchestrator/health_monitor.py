@@ -118,12 +118,12 @@ class HealthMonitor:
     # ------------------------------------------------------------------
 
     def readiness_check(self) -> dict[str, Any]:
-        """Return true readiness  all critical dependencies must be up.
+        """Return true readiness â€” all critical dependencies must be up.
 
         Use this for k8s readinessProbe: the service only receives
         traffic when this returns ready=True.
         """
-        deps = self._check_all_dependencies()
+        deps = await self._check_all_dependencies()
         ready = all(d["healthy"] for d in deps.values())
         return {
             "ready": ready,
@@ -139,7 +139,7 @@ class HealthMonitor:
     def liveness_check(self) -> dict[str, Any]:
         """Return whether the process itself is alive and responsive.
 
-        This only checks that the Python process can respond  it does
+        This only checks that the Python process can respond â€” it does
         NOT check downstream dependencies. Use for k8s livenessProbe.
         """
         return {
@@ -153,22 +153,26 @@ class HealthMonitor:
     # Deep dependency health checks
     # ------------------------------------------------------------------
 
-    def _check_all_dependencies(self) -> dict[str, dict[str, Any]]:
+    async def _check_all_dependencies(self) -> dict[str, dict[str, Any]]:
         """Check every critical dependency and return its status."""
+        import asyncio
+
         results: dict[str, dict[str, Any]] = {}
 
         # Redis
         results["redis"] = self._deep_check_redis()
 
-        # PostgreSQL
-        results["postgres"] = self._deep_check_postgres()
+        # PostgreSQL (wrapped in to_thread to prevent blocking event loop)
+        results["postgres"] = await asyncio.to_thread(self._deep_check_postgres)
 
         # Celery broker (Redis-backed)
         results["celery_broker"] = self._deep_check_celery_broker()
 
         return results
 
-    def _evaluate_redis_fragmentation(self, info: dict[str, Any], context: str) -> dict[str, Any]:
+    def _evaluate_redis_fragmentation(
+        self, info: dict[str, Any], context: str
+    ) -> dict[str, Any]:
         """Extract and evaluate Redis memory fragmentation ratio from an INFO payload.
 
         Returns a small dict with the ratio and derived status, and logs a
@@ -213,7 +217,11 @@ class HealthMonitor:
                 )
 
         return {
-            "fragmentation_ratio": round(fragmentation_ratio, 3) if fragmentation_ratio is not None else None,
+            "fragmentation_ratio": (
+                round(fragmentation_ratio, 3)
+                if fragmentation_ratio is not None
+                else None
+            ),
             "fragmentation_status": fragmentation_status,
             "warn_threshold": self.redis_fragmentation_warn_threshold,
             "critical_threshold": self.redis_fragmentation_critical_threshold,
@@ -234,7 +242,9 @@ class HealthMonitor:
             dep.healthy = True
 
             info = self.redis_client.info()
-            fragmentation_info = self._evaluate_redis_fragmentation(info, context="deep_check")
+            fragmentation_info = self._evaluate_redis_fragmentation(
+                info, context="deep_check"
+            )
             dep.metadata = {
                 "connected_clients": info.get("connected_clients", 0),
                 "used_memory_human": info.get("used_memory_human", "unknown"),
@@ -247,7 +257,8 @@ class HealthMonitor:
             if fragmentation_info["fragmentation_status"] == HealthStatus.CRITICAL:
                 dep.healthy = False
                 dep.error = (
-                    f"Redis memory fragmentation ratio too high: {fragmentation_info['fragmentation_ratio']}"
+                    f"Redis memory fragmentation ratio too high: "
+                    f"{fragmentation_info['fragmentation_ratio']}"
                 )
             dep.last_check = datetime.now(timezone.utc).isoformat()
         except Exception as exc:
@@ -270,9 +281,14 @@ class HealthMonitor:
                 result = conn.execute(__import__("sqlalchemy").text("SELECT 1 AS ok"))
                 row = result.fetchone()
                 dep.healthy = row is not None and row[0] == 1
+
+                # Mark PostgreSQL as healthy in Prometheus
+                POSTGRES_HEALTH.set(1)
             dep.latency_ms = (time.monotonic() - start) * 1000
             dep.last_check = datetime.now(timezone.utc).isoformat()
         except Exception as exc:
+            # Mark PostgreSQL as unhealthy in Prometheus
+            POSTGRES_HEALTH.set(0)
             dep.healthy = False
             dep.error = str(exc)
             dep.latency_ms = (time.monotonic() - start) * 1000
@@ -308,7 +324,9 @@ class HealthMonitor:
     # Existing health methods (unchanged API)
     # ------------------------------------------------------------------
 
-    def check_system_health(self, worker_registry=None, session_manager=None) -> dict[str, Any]:
+    def check_system_health(
+        self, worker_registry=None, session_manager=None
+    ) -> dict[str, Any]:
         """Perform comprehensive system health check."""
         try:
             logger.debug("Performing comprehensive system health check")
@@ -320,6 +338,17 @@ class HealthMonitor:
             }
 
             redis_status = self._check_redis_health()
+
+            # Perform PostgreSQL health check
+            postgres_status = self._deep_check_postgres()
+
+            # Include PostgreSQL status in overall health report
+            health_status["components"]["postgres"] = postgres_status
+
+            # Mark system as critical if PostgreSQL is unavailable
+            if not postgres_status["healthy"]:
+                health_status["overall_status"] = HealthStatus.CRITICAL
+
             health_status["components"]["redis"] = redis_status
             if redis_status["status"] != HealthStatus.HEALTHY:
                 health_status["overall_status"] = HealthStatus.CRITICAL
@@ -328,7 +357,8 @@ class HealthMonitor:
                 worker_status = self.check_worker_health(worker_registry)
                 health_status["components"]["workers"] = worker_status
                 if (
-                    worker_status["status"] in [HealthStatus.CRITICAL, HealthStatus.UNHEALTHY]
+                    worker_status["status"]
+                    in [HealthStatus.CRITICAL, HealthStatus.UNHEALTHY]
                     and health_status["overall_status"] != HealthStatus.CRITICAL
                 ):
                     health_status["overall_status"] = worker_status["status"]
@@ -337,7 +367,8 @@ class HealthMonitor:
                 session_status = self.check_session_health(session_manager)
                 health_status["components"]["sessions"] = session_status
                 if (
-                    session_status["status"] in [HealthStatus.CRITICAL, HealthStatus.DEGRADED]
+                    session_status["status"]
+                    in [HealthStatus.CRITICAL, HealthStatus.DEGRADED]
                     and health_status["overall_status"] == HealthStatus.HEALTHY
                 ):
                     health_status["overall_status"] = session_status["status"]
@@ -351,10 +382,16 @@ class HealthMonitor:
                     health_status["overall_status"] = HealthStatus.DEGRADED
 
             if self.redis_client:
-                self.redis_client.set(self.health_status_key, json.dumps(health_status), ex=300)
-                self.redis_client.set(self.last_check_key, datetime.now(timezone.utc).isoformat())
+                self.redis_client.set(
+                    self.health_status_key, json.dumps(health_status), ex=300
+                )
+                self.redis_client.set(
+                    self.last_check_key, datetime.now(timezone.utc).isoformat(), ex=300
+                )
 
-            logger.info("System health check complete: %s", health_status["overall_status"])
+            logger.info(
+                "System health check complete: %s", health_status["overall_status"]
+            )
             return health_status
 
         except Exception as e:
@@ -413,10 +450,15 @@ class HealthMonitor:
                     if start_time:
                         try:
                             start_dt = datetime.fromisoformat(start_time)
-                            elapsed = (datetime.now(timezone.utc) - start_dt).total_seconds()
+                            elapsed = (
+                                datetime.now(timezone.utc) - start_dt
+                            ).total_seconds()
                             if elapsed > self.session_timeout:
                                 stuck_sessions.append(
-                                    {"session_id": session.get("session_id"), "elapsed_seconds": elapsed}
+                                    {
+                                        "session_id": session.get("session_id"),
+                                        "elapsed_seconds": elapsed,
+                                    }
                                 )
                         except Exception:
                             pass
@@ -432,7 +474,9 @@ class HealthMonitor:
                 "total_active": len(active_sessions),
                 "stuck_sessions": len(stuck_sessions),
                 "stuck_list": stuck_sessions[:5],
-                "max_processing_time": max([s.get("elapsed_seconds", 0) for s in stuck_sessions], default=0),
+                "max_processing_time": max(
+                    [s.get("elapsed_seconds", 0) for s in stuck_sessions], default=0
+                ),
             }
 
         except Exception as e:
@@ -445,10 +489,17 @@ class HealthMonitor:
             logger.debug("Checking queue health")
 
             if not self.redis_client:
-                return {"status": HealthStatus.UNHEALTHY, "error": "Redis not available"}
+                return {
+                    "status": HealthStatus.UNHEALTHY,
+                    "error": "Redis not available",
+                }
 
-            queue_length = self.redis_client.llen("celery_queue") if self.redis_client else 0
+            queue_length = (
+                self.redis_client.llen("celery_queue") if self.redis_client else 0
+            )
 
+            # Update current Celery queue depth
+            QUEUE_DEPTH.set(queue_length)
             status = HealthStatus.HEALTHY
             if queue_length > self.queue_threshold:
                 status = HealthStatus.CRITICAL
@@ -459,9 +510,11 @@ class HealthMonitor:
                 "status": status,
                 "queue_length": queue_length,
                 "threshold": self.queue_threshold,
-                "backlog_percent": (queue_length / self.queue_threshold * 100)
-                if self.queue_threshold > 0
-                else 0,
+                "backlog_percent": (
+                    (queue_length / self.queue_threshold * 100)
+                    if self.queue_threshold > 0
+                    else 0
+                ),
             }
 
         except Exception as e:
@@ -472,13 +525,28 @@ class HealthMonitor:
         """Check Redis connectivity and responsiveness."""
         try:
             if not self.redis_client:
-                return {"status": HealthStatus.UNHEALTHY, "error": "Redis client not initialized"}
+                return {
+                    "status": HealthStatus.UNHEALTHY,
+                    "error": "Redis client not initialized",
+                }
 
             self.redis_client.ping()
+
+            # Mark Redis as healthy in Prometheus
+            REDIS_HEALTH.set(1)
+            # Get Redis server information
             info = self.redis_client.info()
+
+            # Fetch Redis memory statistics
+            used_memory = info.get("used_memory", 0)
+            peak_memory = info.get("used_memory_peak", 0)
+            max_memory = info.get("maxmemory", 0)
+            fragmentation = info.get("mem_fragmentation_ratio", 0)
             connected_clients = info.get("connected_clients", 0)
             used_memory = info.get("used_memory_human", "unknown")
-            fragmentation_info = self._evaluate_redis_fragmentation(info, context="basic_check")
+            fragmentation_info = self._evaluate_redis_fragmentation(
+                info, context="basic_check"
+            )
 
             status = HealthStatus.HEALTHY
             if fragmentation_info["fragmentation_status"] == HealthStatus.CRITICAL:
@@ -493,6 +561,8 @@ class HealthMonitor:
             }
 
         except Exception as e:
+            # Mark Redis as unhealthy in Prometheus
+            REDIS_HEALTH.set(0)
             logger.error("Error checking Redis health: %s", e)
             return {"status": HealthStatus.UNHEALTHY, "error": str(e)}
 
@@ -502,7 +572,11 @@ class HealthMonitor:
             logger.debug("Detecting worker failures")
             failed_workers = worker_registry.detect_unhealthy_workers()
             if failed_workers:
-                logger.warning("Detected %d failed workers: %s", len(failed_workers), failed_workers)
+                logger.warning(
+                    "Detected %d failed workers: %s",
+                    len(failed_workers),
+                    failed_workers,
+                )
             return failed_workers
 
         except Exception as e:
@@ -527,7 +601,9 @@ class HealthMonitor:
                     if start_time:
                         try:
                             start_dt = datetime.fromisoformat(start_time)
-                            elapsed = (datetime.now(timezone.utc) - start_dt).total_seconds()
+                            elapsed = (
+                                datetime.now(timezone.utc) - start_dt
+                            ).total_seconds()
                             if elapsed > self.session_timeout:
                                 stuck_sessions.append(session.get("session_id"))
                                 logger.warning(

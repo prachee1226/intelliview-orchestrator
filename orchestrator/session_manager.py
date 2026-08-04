@@ -21,6 +21,7 @@ from sqlalchemy import select
 from database.db import SessionLocal
 from database.models import InterviewSession
 from monitoring.websocket_manager import ws_manager
+from orchestrator.redis_client import is_circuit_open
 from orchestrator.state_sync import StateSynchronizer
 
 logger = logging.getLogger(__name__)
@@ -60,7 +61,7 @@ class SessionManager:
             FAILED,
             TIMEOUT,
         ],
-        VIDEO_PROCESSING: [ AUDIO_PROCESSING,PROCESSING,EVALUATING,COMPLETED,FAILED,TIMEOUT,],
+        VIDEO_PROCESSING: [AUDIO_PROCESSING, PROCESSING, FAILED, TIMEOUT],
         AUDIO_PROCESSING: [EVALUATING, PROCESSING, FAILED, TIMEOUT],
         EVALUATING: [COMPLETED, PROCESSING, FAILED, TIMEOUT],
         COMPLETED: [],
@@ -99,7 +100,9 @@ class SessionManager:
             # Generate collision-safe unique session ID
             session_id = f"session_{uuid.uuid4().hex[:16]}"
 
-            logger.info(f"Creating new interview session: {session_id} for candidate {candidate_id}")
+            logger.info(
+                f"Creating new interview session: {session_id} for candidate {candidate_id}"
+            )
 
             # Create database record
             interview_session = InterviewSession(
@@ -111,19 +114,7 @@ class SessionManager:
             )
 
             session_db.add(interview_session)
-
-            from monitoring.prometheus_metrics import (
-                SESSIONS_ACTIVE,
-                SESSIONS_CREATED,
-            )
-
             session_db.commit()
-
-            SESSIONS_CREATED.inc()
-
-
-            SESSIONS_ACTIVE.inc()
-            logger.info("Prometheus session metrics updated")
 
             # Sync to Redis cache
             session_data = {
@@ -135,15 +126,13 @@ class SessionManager:
                 "created_at": _utcnow().isoformat(),
                 "updated_at": _utcnow().isoformat(),
                 "risk_score": None,
-                "max_task_retries" : 3,
             }
             self.state_sync.set_session_state(session_id, session_data)
 
             logger.info(f"Session {session_id} created successfully")
             return session_id
 
-        except Exception as e:
-            logger.error(f"Error creating session: {e!s}")
+        except Exception:
             session_db.rollback()
             raise
         finally:
@@ -170,7 +159,9 @@ class SessionManager:
         try:
             # Get current session
             interview = session_db.execute(
-                select(InterviewSession).where(InterviewSession.session_id == session_id)
+                select(InterviewSession).where(
+                    InterviewSession.session_id == session_id
+                )
             ).scalar_one_or_none()
 
             if not interview:
@@ -186,44 +177,35 @@ class SessionManager:
                 )
                 return False
 
-            logger.info(f"Updating session {session_id} status: {current_status} -> {new_status}")
+            logger.info(
+                f"Updating session {session_id} status: {current_status} -> {new_status}"
+            )
 
             # Update database
             interview.status = new_status
             interview.updated_at = _utcnow()
             session_db.commit()
-            from monitoring.prometheus_metrics import (
-                SESSIONS_ACTIVE,
-                SESSIONS_COMPLETED,
-                SESSIONS_FAILED,
-            )
 
-            if new_status == self.COMPLETED:
-              SESSIONS_COMPLETED.inc()
-              SESSIONS_ACTIVE.dec()
-
-            elif new_status == self.FAILED:
-              SESSIONS_FAILED.inc()
-              SESSIONS_ACTIVE.dec()
-
-            # Update Redis cache
-            session_data = self.state_sync.get_session_state(session_id)
-            if session_data:
-                session_data["status"] = new_status
-                session_data["updated_at"] = _utcnow().isoformat()
-                if metadata:
-                    session_data.update(metadata)
-                self.state_sync.set_session_state(session_id, session_data)
+            # Update Redis cache (skip if circuit breaker is open)
+            if not is_circuit_open():
+                session_data = self.state_sync.get_session_state(session_id)
+                if session_data:
+                    session_data["status"] = new_status
+                    session_data["updated_at"] = _utcnow().isoformat()
+                    if metadata:
+                        session_data.update(metadata)
+                    self.state_sync.set_session_state(session_id, session_data)
 
             logger.info(f"Session {session_id} status updated to {new_status}")
 
             # Broadcast the transition to dashboard WebSocket clients (non-blocking).
-            self._broadcast_status(session_id, new_status, interview.risk_score, metadata or {})
+            self._broadcast_status(
+                session_id, new_status, interview.risk_score, metadata or {}
+            )
 
             return True
 
-        except Exception as e:
-            logger.error(f"Error updating session status: {e!s}")
+        except Exception:
             session_db.rollback()
             return False
         finally:
@@ -250,7 +232,9 @@ class SessionManager:
             session_db = SessionLocal()
             try:
                 interview = session_db.execute(
-                    select(InterviewSession).where(InterviewSession.session_id == session_id)
+                    select(InterviewSession).where(
+                        InterviewSession.session_id == session_id
+                    )
                 ).scalar_one_or_none()
 
                 if not interview:
@@ -264,10 +248,24 @@ class SessionManager:
                     "status": interview.status,
                     "risk_score": interview.risk_score,
                     "assigned_node": interview.assigned_node,
-                    "start_time": interview.start_time.isoformat() if interview.start_time else None,
-                    "end_time": interview.end_time.isoformat() if interview.end_time else None,
-                    "created_at": interview.created_at.isoformat() if interview.created_at else None,
-                    "updated_at": interview.updated_at.isoformat() if interview.updated_at else None,
+                    "start_time": (
+                        interview.start_time.isoformat()
+                        if interview.start_time
+                        else None
+                    ),
+                    "end_time": (
+                        interview.end_time.isoformat() if interview.end_time else None
+                    ),
+                    "created_at": (
+                        interview.created_at.isoformat()
+                        if interview.created_at
+                        else None
+                    ),
+                    "updated_at": (
+                        interview.updated_at.isoformat()
+                        if interview.updated_at
+                        else None
+                    ),
                     "video_analysis": interview.video_analysis,
                     "audio_analysis": interview.audio_analysis,
                     "evaluation_analysis": interview.evaluation_analysis,
@@ -282,8 +280,8 @@ class SessionManager:
             finally:
                 session_db.close()
 
-        except Exception as e:
-            logger.error(f"Error retrieving session: {e!s}")
+        except Exception:
+            session_db.rollback()
             return None
 
     def mark_session_failed(self, session_id: str, error_message: str) -> bool:
@@ -297,34 +295,24 @@ class SessionManager:
         Returns:
             bool: True if successful
         """
-        from monitoring.prometheus_metrics import (
-            SESSIONS_ACTIVE,
-            SESSIONS_FAILED,
-        )
-        SESSIONS_FAILED.inc()
-        print("SESSIONS_FAILED =", SESSIONS_FAILED._value.get())
-        SESSIONS_ACTIVE.dec()
         logger.warning(f"Marking session {session_id} as failed: {error_message}")
 
-        return self.update_session_status(session_id, self.FAILED, {"error_message": error_message})
+        return self.update_session_status(
+            session_id, self.FAILED, {"error_message": error_message}
+        )
 
     def mark_session_completed(self, session_id: str, risk_score: float) -> bool:
-        """
-        Mark a session as completed with final risk score
 
-        Args:
-            session_id: Session identifier
-            risk_score: Final calculated risk score
-
-        Returns:
-            bool: True if successful
-        """
-        logger.info(f"Marking session {session_id} as completed with risk score {risk_score}")
+        logger.info(
+            f"Marking session {session_id} as completed with risk score {risk_score}"
+        )
 
         session_db = SessionLocal()
         try:
             interview = session_db.execute(
-                select(InterviewSession).where(InterviewSession.session_id == session_id)
+                select(InterviewSession).where(
+                    InterviewSession.session_id == session_id
+                )
             ).scalar_one_or_none()
 
             if not interview:
@@ -334,40 +322,22 @@ class SessionManager:
             interview.risk_score = risk_score
             interview.end_time = _utcnow()
             interview.updated_at = _utcnow()
-
-            from monitoring.prometheus_metrics import (
-                RISK_SCORE,
-                SESSION_PROCESSING_DURATION,
-                SESSIONS_ACTIVE,
-                SESSIONS_COMPLETED,
-            )
             session_db.commit()
-            SESSIONS_COMPLETED.inc()
-            print("SESSIONS_COMPLETED =", SESSIONS_COMPLETED._value.get())
-            SESSIONS_ACTIVE.dec()
 
-            RISK_SCORE.observe(risk_score)
-
-            if interview.start_time:
-              duration = (
-              interview.end_time - interview.start_time
-              ).total_seconds()
-              SESSION_PROCESSING_DURATION.observe(duration)
-
-            # Update Redis
-            session_data = self.state_sync.get_session_state(session_id)
-            if session_data:
-                session_data["status"] = self.COMPLETED
-                session_data["risk_score"] = risk_score
-                session_data["end_time"] = _utcnow().isoformat()
-                session_data["updated_at"] = _utcnow().isoformat()
-                self.state_sync.set_session_state(session_id, session_data)
+            # Update Redis (skip if circuit breaker is open)
+            if not is_circuit_open():
+                session_data = self.state_sync.get_session_state(session_id)
+                if session_data:
+                    session_data["status"] = self.COMPLETED
+                    session_data["risk_score"] = risk_score
+                    session_data["end_time"] = _utcnow().isoformat()
+                    session_data["updated_at"] = _utcnow().isoformat()
+                    self.state_sync.set_session_state(session_id, session_data)
 
             logger.info(f"Session {session_id} marked as completed")
             return True
 
-        except Exception as e:
-            logger.error(f"Error marking session completed: {e!s}")
+        except Exception:
             session_db.rollback()
             return False
         finally:

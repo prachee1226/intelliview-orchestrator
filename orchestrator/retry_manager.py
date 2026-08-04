@@ -71,7 +71,6 @@ class RetryManager:
         )
 
     def can_retry(self, session_id: str) -> bool:
-
         """
         Check if a session can be retried (hasn't exceeded max attempts)
 
@@ -83,19 +82,12 @@ class RetryManager:
         """
         try:
             retry_count = self.get_retry_count(session_id)
-
-            max_retries = self.max_retries
-
-            if self.redis_client:
-                session_json = self.redis_client.get(f"session:{session_id}")
-                if session_json:
-                    session_data = json.loads(session_json)
-                    max_retries = session_data.get("max_task_retries", self.max_retries)
-
-            can_retry = retry_count < max_retries
+            can_retry = retry_count < self.max_retries
 
             if can_retry:
-                logger.debug(f"Session {session_id} can retry ({retry_count}/{self.max_retries})")
+                logger.debug(
+                    f"Session {session_id} can retry ({retry_count}/{self.max_retries})"
+                )
             else:
                 logger.warning(
                     f"Session {session_id} max retries exceeded ({retry_count}/{self.max_retries})"
@@ -107,47 +99,57 @@ class RetryManager:
             logger.error(f"Error checking if can retry: {e!s}")
             return False
 
-    def schedule_retry(self, session_id:str, delay_seconds: int | None = None,) -> bool:
-
+    def schedule_retry(
+        self,
+        session_id: str,
+        delay_seconds: int | None = None,
+    ) -> bool:
         """
-        Schedule a retry.
+        Schedule a retry for a failed task
 
-        If retries remain, schedule the retry.
+        Calculates appropriate delay based on retry attempt count and strategy,
+        then schedules the task for retry after that delay.
 
-        If maximum retries have been exceeded,
-        return False so the FaultManager can
-        move the task to the Dead Letter Queue.
+        Args:
+            session_id: ID of session to retry
+            delay_seconds: Optional override for delay (uses calculated if None)
+
+        Returns:
+            True if retry was scheduled, False otherwise
         """
         try:
-
             if not self.can_retry(session_id):
                 logger.warning(
-                "Maximum retries exceeded for session %s. Sending to DLQ.",
-                session_id,
+                    "Maximum retries exceeded for session %s. Sending to DLQ.",
+                    session_id,
                 )
                 return False
 
+            # Get current retry count and increment
             retry_count = self.increment_retry(session_id)
 
+            # Calculate delay if not provided
             if delay_seconds is None:
                 delay_seconds = self._calculate_delay(retry_count)
+            else:
+                delay_seconds = min(delay_seconds, self.max_delay)
 
+            logger.info(
+                f"Scheduling retry for {session_id}: attempt {retry_count}, delay {delay_seconds}s"
+            )
+
+            # Create retry record
             retry_data = {
                 "session_id": session_id,
                 "retry_count": retry_count,
-                "delay_seconds": delay_seconds,
                 "scheduled_at": datetime.now(timezone.utc).isoformat(),
                 "retry_after": (
-                    datetime.now(timezone.utc)
-                    + timedelta(seconds=delay_seconds)
+                    datetime.now(timezone.utc) + timedelta(seconds=delay_seconds)
                 ).isoformat(),
                 "strategy": self.strategy.value,
             }
 
-
-
             if self.redis_client:
-
                 scheduled_key = f"{self.retry_scheduled_key}{session_id}"
 
                 self.redis_client.set(
@@ -157,24 +159,25 @@ class RetryManager:
                 )
 
                 retry_key = f"{self.retry_key_prefix}{session_id}"
-
                 self.redis_client.set(
                     retry_key,
                     json.dumps(retry_data),
                     ex=delay_seconds + 600,
                 )
 
-            logger.info(
-                "Retry %d scheduled for %s after %d seconds",
-                retry_count,
-                session_id,
-                delay_seconds,
-            )
+                # Add to scheduled retry set (expire based on retry time)
+                scheduled_key = f"{self.retry_scheduled_key}{session_id}"
+                self.redis_client.set(
+                    scheduled_key,
+                    json.dumps(retry_data),
+                    ex=delay_seconds,
+                )
+
+                logger.debug(f"Retry scheduled for {session_id} in {delay_seconds}s")
 
             return True
 
         except Exception as e:
-
             logger.exception(e)
             return False
 
@@ -200,7 +203,9 @@ class RetryManager:
         # Cap at max_delay
         delay = min(delay, self.max_delay)
 
-        logger.debug(f"Calculated delay for retry {retry_count}: {delay}s using {self.strategy.value}")
+        logger.debug(
+            f"Calculated delay for retry {retry_count}: {delay}s using {self.strategy.value}"
+        )
 
         return delay
 
@@ -242,10 +247,19 @@ class RetryManager:
                 return 1
 
             count_key = f"{self.retry_count_key}{session_id}"
-            count = self.redis_client.incr(count_key)
 
-            # Set TTL to 7 days
-            self.redis_client.expire(count_key, 604800)
+            # Use MULTI/EXEC pipeline to atomically INCR and EXPIRE
+            client = getattr(self.redis_client, "raw", self.redis_client)
+            if hasattr(client, "pipeline"):
+                pipe = client.pipeline()
+                pipe.incr(count_key)
+                pipe.expire(count_key, 604800)
+                results = pipe.execute()
+                count = results[0]
+            else:
+                count = self.redis_client.incr(count_key)
+                # Set TTL to 7 days
+                self.redis_client.expire(count_key, 604800)
 
             logger.debug(f"Incremented retry count for {session_id} to {count}")
 
@@ -254,7 +268,6 @@ class RetryManager:
         except Exception as e:
             logger.error(f"Error incrementing retry count: {e!s}")
             return 1
-
 
     def get_retry_info(self, session_id: str) -> dict[str, Any]:
         """
@@ -283,7 +296,9 @@ class RetryManager:
                 "max_retries": self.max_retries,
                 "can_retry": can_retry,
                 "retry_strategy": self.strategy.value,
-                "next_delay": self._calculate_delay(retry_count + 1) if can_retry else None,
+                "next_delay": (
+                    self._calculate_delay(retry_count + 1) if can_retry else None
+                ),
             }
 
             if retry_data:
@@ -314,7 +329,9 @@ class RetryManager:
             count = 0
 
             while count < limit:
-                cursor, keys = self.redis_client.scan(cursor, match=f"{self.retry_scheduled_key}*", count=100)
+                cursor, keys = self.redis_client.scan(
+                    cursor, match=f"{self.retry_scheduled_key}*", count=100
+                )
 
                 for key in keys:
                     if count >= limit:

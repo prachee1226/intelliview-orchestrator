@@ -1,4 +1,10 @@
 """
+Deprecated.
+
+Video processing has moved to the standalone CV microservice.
+This module is retained temporarily for backwards compatibility/tests.
+
+
 Video Analysis Pipeline
 Handles computer vision tasks for interview monitoring
 
@@ -45,7 +51,9 @@ def _real_detect_face(session_id: str) -> dict[str, Any] | None:
         return {
             "faces_found": faces_found,
             "face_count": result["face_count"],
-            "confidence": round(max((f["confidence"] for f in result["faces"]), default=0.0), 3),
+            "confidence": round(
+                max((f["confidence"] for f in result["faces"]), default=0.0), 3
+            ),
             "bounding_boxes": result["faces"],
             "timestamp": time.time(),
         }
@@ -54,12 +62,17 @@ def _real_detect_face(session_id: str) -> dict[str, Any] | None:
         return None
 
 
-def _real_detect_head_movement(session_id: str) -> dict[str, Any] | None:
+def _real_detect_head_movement(
+    session_id: str, video_url: str | None = None
+) -> dict[str, Any] | None:
     """Detect gaze deviation using MediaPipe face mesh landmarks.
 
-    High average landmark drift from the canonical front-facing position
-    suggests the candidate is looking away.
+    Accepts a ``video_url`` pointing to the candidate's video stream.
+    Falls back to the ``VIDEO_STREAM_URL`` environment variable if not provided.
+    Returns ``None`` if no URL is available, so the seeded stub fires.
     """
+    import os
+
     try:
         import cv2
         import mediapipe as mp  # type: ignore
@@ -69,8 +82,23 @@ def _real_detect_head_movement(session_id: str) -> dict[str, Any] | None:
         if not HAS_MEDIAPIPE:
             return None
 
-        cap = cv2.VideoCapture(0)
+        # Resolve URL: prefer explicit arg → env var → fail gracefully
+        url = video_url or os.environ.get("VIDEO_STREAM_URL", "").strip()
+        if not url:
+            logger.debug(
+                "Head-movement detection skipped for session %s: no video URL configured "
+                "(set VIDEO_STREAM_URL env var or pass video_url argument).",
+                session_id,
+            )
+            return None
+
+        cap = cv2.VideoCapture(url)
         if not cap.isOpened():
+            logger.warning(
+                "Could not open video stream for session %s: %s",
+                session_id,
+                url,
+            )
             return None
         frames: list[Any] = []
         for _ in range(10):
@@ -83,7 +111,9 @@ def _real_detect_head_movement(session_id: str) -> dict[str, Any] | None:
             return None
 
         rgb = cv2.cvtColor(frames[-1], cv2.COLOR_BGR2RGB)
-        with mp.solutions.face_mesh.FaceMesh(static_image_mode=True, min_detection_confidence=0.5) as mesh:
+        with mp.solutions.face_mesh.FaceMesh(
+            static_image_mode=True, min_detection_confidence=0.5
+        ) as mesh:
             results = mesh.process(rgb)
             if not results.multi_face_landmarks:
                 return {
@@ -142,7 +172,9 @@ def _real_detect_multiple_persons(session_id: str) -> dict[str, Any] | None:
         return {
             "multiple_persons_detected": count > 1,
             "person_count": count,
-            "detection_confidence": round(max((f["confidence"] for f in result["faces"]), default=0.0), 3),
+            "detection_confidence": round(
+                max((f["confidence"] for f in result["faces"]), default=0.0), 3
+            ),
             "timestamp": time.time(),
         }
     except Exception as exc:

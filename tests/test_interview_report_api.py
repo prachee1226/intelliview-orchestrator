@@ -9,6 +9,7 @@ from orchestrator.main import app
 
 client = TestClient(app)
 
+
 def test_get_interview_report_success():
     mock_db = MagicMock()
 
@@ -18,7 +19,9 @@ def test_get_interview_report_success():
         start_time=datetime(2023, 1, 1, 10, 0, 0),
         end_time=datetime(2023, 1, 1, 11, 0, 0),
         questions_asked=[{"question_id": "q1", "text": "What is AI?"}],
-        answers_provided=[{"question_id": "q1", "answer_text": "Artificial Intelligence"}],
+        answers_provided=[
+            {"question_id": "q1", "answer_text": "Artificial Intelligence"}
+        ],
         feedback_generated=[{"question_id": "q1", "feedback": "Good", "score": 9.0}],
         evaluation_analysis={
             "quality": 8.0,
@@ -26,24 +29,22 @@ def test_get_interview_report_success():
                 "strengths": ["Strong fundamentals"],
                 "improvements": ["More detail needed"],
                 "recommendation": "progress",
-                "detailed_feedback": "Overall good."
-            }
+                "detailed_feedback": "Overall good.",
+            },
         },
-        risk_score=0.1
+        risk_score=0.1,
     )
 
     mock_candidate = Candidate(
-        candidate_id="cand_123",
-        name="John Doe",
-        email="john@example.com"
+        candidate_id="cand_123", name="John Doe", email="john@example.com"
     )
 
     def side_effect(stmt):
         mock_result = MagicMock()
         stmt_str = str(stmt).lower()
-        if 'interview_sessions' in stmt_str or 'interviewsession' in stmt_str:
+        if "interview_sessions" in stmt_str or "interviewsession" in stmt_str:
             mock_result.scalar_one_or_none.return_value = mock_session
-        elif 'candidates' in stmt_str or 'candidate' in stmt_str:
+        elif "candidates" in stmt_str or "candidate" in stmt_str:
             mock_result.scalar_one_or_none.return_value = mock_candidate
         else:
             mock_result.scalar_one_or_none.return_value = None
@@ -89,15 +90,12 @@ def test_get_interview_report_session_not_found():
 def test_get_interview_report_candidate_not_found():
     mock_db = MagicMock()
 
-    mock_session = InterviewSession(
-        session_id="session_123",
-        candidate_id="cand_123"
-    )
+    mock_session = InterviewSession(session_id="session_123", candidate_id="cand_123")
 
     def side_effect(stmt):
         mock_result = MagicMock()
         stmt_str = str(stmt).lower()
-        if 'interview_sessions' in stmt_str or 'interviewsession' in stmt_str:
+        if "interview_sessions" in stmt_str or "interviewsession" in stmt_str:
             mock_result.scalar_one_or_none.return_value = mock_session
         else:
             mock_result.scalar_one_or_none.return_value = None
