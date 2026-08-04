@@ -282,23 +282,22 @@ class LoadBalancer:
         """
         available = self._get_cached_workers()
 
-if not available:
-    return None
+        if not available:
+            return None
 
-available.sort(
-    key=lambda w: (
-        w["active_tasks"] /
-        self.worker_registry.get_worker_weight(w)
-    )
-)
-
+        available.sort(
+            key=lambda w: (
+                w["active_tasks"] /
+                self.worker_registry.get_worker_weight(w)
+            )
+        )
 
         # Normalize priority to lowercase so "High"/"high"/"HIGH" all work
         priority = priority.lower()
 
         # ── Step 1: Filter candidate pool by priority ─────────────────────────
         if priority == "high":
-        return available[0]
+            return available[0]
 
         # For medium priority, select from least loaded
         if priority == "medium":

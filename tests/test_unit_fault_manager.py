@@ -37,7 +37,9 @@ def _manager():
     # Expose the mock so tests can inspect calls made after construction.
     fm.redis_client = mock_redis.return_value
     return fm
-        return FaultManager()
+
+
+# Removed duplicate return FaultManager()
 
 
 def test_log_failure_appends_to_log_key():

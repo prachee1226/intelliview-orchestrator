@@ -154,13 +154,11 @@ class WorkerRegistry:
                         if isinstance(v, (int, float))
                         and k
                         in {
-                            in {
-                             "capacity",
-                             "active_tasks",
-                             "total_tasks_processed",
-                             "failed_tasks",
-                             "failure_count",
-}
+                            "capacity",
+                            "active_tasks",
+                            "total_tasks_processed",
+                            "failed_tasks",
+                            "failure_count",
                         }
                         else str(v)
                     )
@@ -366,11 +364,11 @@ class WorkerRegistry:
             return False
         
         def record_failure(self, worker_id: str) -> None:
-    """
-    Record a failed task and apply a temporary penalty.
-    """
-    with self.lock:
-        worker = self.local_workers.get(worker_id)
+            """
+            Record a failed task and apply a temporary penalty.
+            """
+            with self.lock:
+                worker = self.local_workers.get(worker_id)
         if not worker:
             return
 
@@ -403,13 +401,13 @@ def record_success(self, worker_id: str) -> None:
     Reset penalty after successful execution.
     """
     with self.lock:
-        worker = self.local_workers.get(worker_id)
-        if not worker:
-            return
+            worker = self.local_workers.get(worker_id)
+            if not worker:
+                return
 
-        worker["failure_count"] = 0
-        worker["penalty_weight"] = 1.0
-        worker["penalty_until"] = None
+                worker["failure_count"] = 0
+                worker["penalty_weight"] = 1.0
+                worker["penalty_until"] = None
 
     if self.redis_client:
         key = f"{self.WORKER_KEY_PREFIX}{worker_id}"
@@ -574,7 +572,7 @@ def get_worker_weight(self, worker: dict[str, Any]) -> float:
         return unhealthy
     
     def record_worker_failure(self, worker_id: str):
-    worker = self.local_workers.get(worker_id)
+        worker = self.local_workers.get(worker_id)
 
     if not worker:
         return
@@ -588,8 +586,7 @@ def get_worker_weight(self, worker: dict[str, Any]) -> float:
         ).isoformat()
 
         def clear_penalty(self, worker_id: str):
-
-    worker = self.local_workers.get(worker_id)
+            worker = self.local_workers.get(worker_id)
 
     if not worker:
         return
@@ -599,8 +596,7 @@ def get_worker_weight(self, worker: dict[str, Any]) -> float:
     worker["penalty_until"] = None
 
     def get_worker_weight(self, worker):
-
-    penalty_until = worker.get("penalty_until")
+        penalty_until = worker.get("penalty_until")
 
     if penalty_until:
 
@@ -624,7 +620,7 @@ def record_failure(self, worker_id: str):
         worker["penalty_weight"] = 0.5
 
     def record_success(self, worker_id: str):
-    worker = self.local_workers.get(worker_id)
+        worker = self.local_workers.get(worker_id)
     if not worker:
         return
 
@@ -632,7 +628,7 @@ def record_failure(self, worker_id: str):
     worker["penalty_weight"] = 1.0
 
     def get_worker_weight(self, worker):
-    return worker.get("penalty_weight", 1.0)
+        return worker.get("penalty_weight", 1.0)
 
 
     def deregister_worker(self, worker_id: str) -> bool:

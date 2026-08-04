@@ -201,12 +201,13 @@ def _after_parallel(self, session_id: str, video_result: dict, audio_result: dic
 
 @celery_app.task(bind=True, max_retries=3, name="workers.tasks.process_interview_session")
 def process_interview_session(self, session_id):
-    task_name = self.name
-    start_time = time.perf_counter()
-
+    """
     Video and audio run in parallel via a Celery group; the evaluation
     and risk scoring stages run sequentially after both complete.
     """
+    task_name = self.name
+    start_time = time.perf_counter()
+
     worker_hostname = socket.gethostname()
     registry = WorkerRegistry()
 
